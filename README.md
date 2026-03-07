@@ -1,90 +1,380 @@
-# 修复DAPlink在Ubuntu权限问题
+# 一、系统总体说明
 
+本系统为一个基于机器视觉与嵌入式控制的**标靶自动水平对正系统**。系统通过摄像头获取标靶图像，利用计算机视觉算法检测标靶轮廓并计算其旋转角度，然后将角度误差通过串口发送至 STM32 下位机。STM32 使用 PID 控制算法驱动舵机，使标靶逐渐调整至水平状态。
 
+系统主要由三个部分组成：
 
-## 前言
+**视觉检测模块（Python + OpenCV）**
 
-今天我尝试在我的Ubuntu24.04.03安装的Clion使用openocd通过连接开发版上的DAPLink烧录程序，一直遇到报错，具体代码为
+负责：
 
-```
-/usr/local/bin/openocd -s /usr/local/share/openocd/scripts -f /home/pzmpdm/STM32_Project/daplink.cfg -c "tcl_port disabled" -c "gdb_port disabled" -c "tcl_port disabled" -c "program \"/home/pzmpdm/STM32_Project/firstLinux/build/Debug/firstLinux.elf\"" -c reset -c shutdown
-Open On-Chip Debugger 0.12.0+dev-01312-gaa9ff8dc5 (2025-12-05-16:38)
-Licensed under GNU GPL v2
-For bug reports, read
-	http://openocd.org/doc/doxygen/bugs.html
-adapter speed: 1000 kHz
-DEPRECATED! use 'tcl port' not 'tcl_port'
-DEPRECATED! use 'gdb port', not 'gdb_port'
-DEPRECATED! use 'tcl port' not 'tcl_port'
-Error: unable to open CMSIS-DAP device 0xd28:0x204
-Error: unable to find a matching CMSIS-DAP device
-** OpenOCD init failed **
-shutdown command invoked
-embedded:startup.tcl:1949: Error: 
-in procedure 'program' 
-in procedure 'program_error' called at file "embedded:startup.tcl", line 1984
-at file "embedded:startup.tcl", line 1949
-```
+- 摄像头采集图像
+- HSV颜色分割
+- 轮廓检测
+- 标靶四边形识别
+- 计算标靶旋转角度
 
-并且在终端输入以下指令显示可以正常连接
+**通信模块（串口通信）**
+
+负责：
+
+- Python → STM32 发送误差
+- STM32 → Python 返回状态
+
+通信协议格式：
 
 ```
-sudo openocd -f <your daplink.cfg path>
+e±xxxx\n
 ```
 
-在询问deepseek和chatGPT后，都告诉我这是因为权限问题，它们的解决方法都是添加udev规则，将usb中的VID:0d28 PID:0204权限改为0666，具体规则如下
+例如：
 
 ```
-SUBSYSTEM=="usb", ATTR{idVendor}=="0d28", ATTR{idProduct}=="0204", MODE="0666"
+e-235\n
 ```
 
-编者尝试后**无法解决**，继续追问chatGPT，得到以下解决方法
-
-
-
-## 解决方案
-
-### 1.创建规则文件
+表示：
 
 ```
-sudo vim /etc/udev/rules.d/60-daplink.rules
+error_angle = -2.35°
 ```
 
-### 2.添加以下三行
+**控制执行模块（STM32 + PID）**
+
+负责：
+
+- 接收角度误差
+- PID计算
+- 产生PWM
+- 驱动SG90舵机
+
+最终实现：
 
 ```
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0d28", MODE="0666"
-KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0d28", ATTRS{idProduct}=="0204", MODE="0666"
-SUBSYSTEM=="usb", ATTR{idVendor}=="0d28", MODE="0666"
+标靶角度 → 自动调整 → 水平
 ```
 
-### 3.保存，然后在终端执行
+------
+
+# 二、系统控制结构图
+
+系统整体属于**视觉伺服控制系统（Visual Servo System）**。
 
 ```
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+          ┌──────────────┐
+          │   摄像头采集  │
+          └──────┬───────┘
+                 │
+                 ▼
+        ┌──────────────────┐
+        │  Python视觉算法   │
+        │                  │
+        │ HSV分割          │
+        │ 轮廓检测         │
+        │ 四边形识别       │
+        │ 角度计算         │
+        └──────┬───────────┘
+               │
+               │ error_angle
+               │
+               ▼
+        ┌──────────────────┐
+        │ 串口通信 UART     │
+        └──────┬───────────┘
+               │
+               ▼
+        ┌──────────────────┐
+        │  STM32 PID控制器  │
+        │                  │
+        │ 误差计算         │
+        │ PID运算          │
+        │ PWM输出          │
+        └──────┬───────────┘
+               │
+               ▼
+        ┌──────────────────┐
+        │     SG90舵机      │
+        └──────┬───────────┘
+               │
+               ▼
+        ┌──────────────────┐
+        │   标靶姿态变化    │
+        └──────┬───────────┘
+               │
+               ▼
+           摄像头再次检测
 ```
 
-### 4.拔插DAPLink，执行
+该结构形成**闭环控制系统**。
+
+------
+
+# 三、Python视觉程序流程图
+
+Python端主要负责视觉识别与误差计算。
 
 ```
-ls -l /dev/hidraw*
+开始
+  │
+  ▼
+初始化摄像头
+初始化串口
+  │
+  ▼
+读取摄像头图像
+  │
+  ▼
+转换HSV颜色空间
+  │
+  ▼
+颜色阈值分割
+  │
+  ▼
+中值滤波降噪
+  │
+  ▼
+轮廓检测
+  │
+  ▼
+是否存在轮廓？
+ ┌───────┴────────┐
+ │                │
+否               是
+ │                │
+ │        面积筛选
+ │                │
+ │        多边形拟合
+ │                │
+ │        是否四边形？
+ │        ┌─────┴─────┐
+ │        │           │
+ │       否          是
+ │        │           │
+ │        │      计算四边形顶点
+ │        │           │
+ │        │      计算顶部边角度
+ │        │           │
+ │        │      角度归一化
+ │        │           │
+ │        │      得到error_angle
+ │        │
+ │
+ ▼
+目标是否丢失？
+ │
+ ├──是 → 发送 e0
+ │
+ └──否 → 发送 e(angle)
+ 
+  │
+  ▼
+显示识别结果
+  │
+  ▼
+下一帧循环
 ```
 
-这时应该看到：
+------
+
+# 四、角度计算原理
+
+系统通过检测标靶四边形的**顶部边缘斜率**计算旋转角度。
+
+步骤：
+
+1）检测四边形四个顶点
 
 ```
-crw-rw-rw- 1 root root ...
+(x1,y1)
+(x2,y2)
+(x3,y3)
+(x4,y4)
 ```
 
-此时权限问题**立即消失**
+2）选取最上方两个点
 
-并且在Clion中可以正常烧录程序
+```
+p1(x1,y1)
+p2(x2,y2)
+```
 
+3）计算边向量
 
+```
+dx = x2 - x1
+dy = y2 - y1
+```
 
-## 结语
+4）计算角度
 
-ARM公司在设计DAPlink时为了使其能够 **“即插即用”** ，无需安装对应驱动，所以 CMSIS-DAP 协议是基于 **HID** 作为调试接口，而 HID 设备大多为鼠标、键盘，出于安全原因Linux默认严格限制访问，就出现了以上问题。而ST-Link走的是 **USB** 协议，有ST公司专门提供的USB描述符，Ubuntu内置的udev规则自动允许普通用户访问。**祝你不用再sudo openocd!**
+```
+angle = atan2(dy , dx)
+```
 
+角度单位转换：
 
+```
+angle = degrees(angle)
+```
+
+5）角度归一化
+
+```
+if angle > 90:
+    angle -= 180
+elif angle < -90:
+    angle += 180
+```
+
+最终得到
+
+```
+error_angle ∈ [-90°, 90°]
+```
+
+------
+
+# 五、STM32控制程序流程图
+
+STM32负责接收误差并执行PID控制。
+
+```
+系统初始化
+ │
+ ├─ UART初始化
+ ├─ PWM初始化
+ ├─ PID参数初始化
+ │
+ ▼
+等待串口数据
+ │
+ ▼
+接收到数据？
+ │
+ ├─否 → 继续等待
+ │
+ └─是
+      │
+      ▼
+解析串口数据
+      │
+      ▼
+提取控制标志
+(e / p / i / d)
+      │
+      ▼
+是否为误差数据 e ?
+      │
+      ├─否
+      │   │
+      │   └─修改PID参数
+      │
+      └─是
+          │
+          ▼
+      计算误差 error
+          │
+          ▼
+      PID运算
+          │
+          ▼
+      输出控制量 control
+          │
+          ▼
+      更新舵机角度
+          │
+          ▼
+      PWM输出
+```
+
+------
+
+# 六、PID控制结构图
+
+控制器采用经典PID结构。
+
+```
+                +-------------+
+                |   目标值    |
+                |  angle=0°   |
+                +------+------+ 
+                       │
+                       ▼
+                 误差计算
+                e = target - angle
+                       │
+                       ▼
+              +----------------+
+              |   PID控制器     |
+              |                |
+              | P  比例控制     |
+              | I  积分控制     |
+              | D  微分控制     |
+              +--------+-------+
+                       │
+                       ▼
+                 控制量输出
+                 servo_angle
+                       │
+                       ▼
+                  舵机执行
+                       │
+                       ▼
+                 标靶姿态变化
+                       │
+                       ▼
+                  摄像头检测
+                       │
+                       └────────反馈─────────
+```
+
+------
+
+# 七、系统特点
+
+本系统具有以下特点：
+
+**1 视觉闭环控制**
+
+系统通过摄像头持续检测目标姿态，实现实时反馈控制。
+
+**2 实时性较好**
+
+Python端图像处理帧率约为：
+
+```
+30 FPS
+```
+
+控制刷新率：
+
+```
+30Hz
+```
+
+**3 控制精度较高**
+
+角度数据放大100倍传输：
+
+```
+error_angle × 100
+```
+
+可达到：
+
+```
+0.01° 精度
+```
+
+**4 系统结构清晰**
+
+系统模块分为：
+
+```
+视觉层
+通信层
+控制层
+执行层
+```
+
+具有良好的扩展性。
